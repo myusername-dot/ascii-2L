@@ -48,6 +48,7 @@ public class CharacterSet<T> {
     private final boolean[]    valid;
     private final double[]     coefficient;
     private final double[]     correction;
+    private final byte[][] symbolPixels; // [symbolIndex][row * cols + col]
     private final int[]        flags;
     private final int[]        codePoints;
     private final HashMap<Integer, T> symbolsByCodePoints;
@@ -135,9 +136,20 @@ public class CharacterSet<T> {
             correction[i] = cCr;
         }
 
+        symbolPixels = new byte[size][];
+        for (int i = 0; i < size; i++) {
+            Mat s = (Mat) this.symbols[i];
+            int cols = s.cols(), rows = s.rows();
+            byte[] buf = new byte[rows * cols];
+            s.get(0, 0, buf);        // ОДИН JNI-вызов на символ
+            symbolPixels[i] = buf;
+        }
+
         currentUSize = (int) (Booleans.asList(valid).stream().filter(Boolean::booleanValue).count());
         log.info("number of valid characters without fill: " + currentUSize);
     }
+
+    public byte[] getPixels(int index) { return symbolPixels[index]; }
 
     public T get(int index) {
         return symbols[index];

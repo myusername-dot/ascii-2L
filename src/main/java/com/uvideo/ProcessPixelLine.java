@@ -69,6 +69,9 @@ public class ProcessPixelLine implements ProcessLine<Mat> {
     private final StringBuffer dstTextLine;
     private final CountDownLatch latch;
 
+    private final byte[] threshBytes;
+    private final int    threshCols;
+
     private enum Move {CENTER, LEFT, UP, RIGHT, DOWN}
 
     public static int setSymbols(List<File> sImages, List<Integer> chars) throws IllegalArgumentException {
@@ -209,6 +212,12 @@ public class ProcessPixelLine implements ProcessLine<Mat> {
                 e.printStackTrace();
             }
         }
+
+        // в конструкторе:
+        threshCols  = thresh1Line.cols();
+        threshBytes = new byte[thresh1Line.rows() * threshCols];
+        thresh1Line.get(0, 0, threshBytes);   // ОДИН JNI-вызов на строку
+
         this.latch = latch;
     }
 
@@ -224,50 +233,54 @@ public class ProcessPixelLine implements ProcessLine<Mat> {
         this(thresh1Line, rgbLine, grayLine, thresh2Line, latch, -1, -1, false);
     }
 
-    private double compare(int pos, Mat symbol, double colsCoefficient, double coefficientCorrection, Move moveH) {
+    private double compare(int pos, byte[] symbol, int symbolRows, int symbolCols,
+                           double colsCoefficient, double coefficientCorrection, Move moveH) {
         double diffsSSum = 0, diffsTSum = 0;
-        for (int i = 0; i < symbol.rows(); i++)
-            for (int j = 0; j < symbol.cols(); j++) {
-                double s, t, diff;
-                if (moveH == Move.CENTER) s = symbol.get(i, j)[0];
-                else if (moveH == Move.UP && i != 0) s = symbol.get(i - 1, j)[0];
-                else if (moveH == Move.DOWN && i != symbol.rows() - 1) s = symbol.get(i + 1, j)[0];
-                else s = 255.;
-                t = thresh1Line.get(i, pos + j)[0];
-                diff = s - t;
+        final int tBase = pos;                 // позиция в threshBytes для j=0
+        for (int i = 0; i < symbolRows; i++) {
+            // индекс сдвига по вертикали внутри символа (как было)
+            int si = i;
+            if      (moveH == Move.UP   && i != 0)              si = i - 1;
+            else if (moveH == Move.DOWN && i != symbolRows - 1) si = i + 1;
+            else if (moveH == Move.UP   && i == 0)              si = -1; // маркер "255"
+            else if (moveH == Move.DOWN && i == symbolRows - 1) si = -1;
+
+            for (int j = 0; j < symbolCols; j++) {
+                double s = (si < 0) ? 255. : (symbol[si * symbolCols + j] & 0xFF);
+                double t = threshBytes[i * threshCols + tBase + j] & 0xFF;
+                double diff = s - t;
                 if (Math.abs(diff) <= DIFF) continue;
                 if (diff < 0) diffsSSum -= diff;
-                else diffsTSum += diff;
+                else          diffsTSum += diff;
             }
-
+        }
         return (diffsSSum / coefficientCorrection + diffsTSum) / colsCoefficient;
-        //return (diffsSSum + diffsTSum) / colsCoefficient / coefficientCorrection;
     }
 
-    private double multi9Compare(int leftPos, Mat symbol, double c, double cCr, int flag) {
+    private double multi9Compare(int leftPos, byte[] symbol, int symbolRows, int symbolCols, double c, double cCr, int flag) {
         // Center
-        double diff, bestC = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT, symbol, c, cCr, Move.CENTER);
+        double diff, bestC = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT, symbol, symbolRows, symbolCols, c, cCr, Move.CENTER);
         if (flag == FLAG_DONT_MOVE) return bestC;
-        diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT, symbol, c, cCr, Move.UP);
+        diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT, symbol, symbolRows, symbolCols, c, cCr, Move.UP);
         if (bestC > diff) bestC = diff;
-        diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT, symbol, c, cCr, Move.DOWN);
+        diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT, symbol, symbolRows, symbolCols, c, cCr, Move.DOWN);
         if (bestC > diff) bestC = diff;
         //if (bestC < 50) return 0;
         if (flag != FLAG_DONT_MOVE_X) {
             // Left
-            diff = compare(leftPos, symbol, c, cCr, Move.CENTER);
+            diff = compare(leftPos, symbol, symbolRows, symbolCols, c, cCr, Move.CENTER);
             if (bestC > diff) bestC = diff;
-            diff = compare(leftPos, symbol, c, cCr, Move.UP);
+            diff = compare(leftPos, symbol, symbolRows, symbolCols, c, cCr, Move.UP);
             if (bestC > diff) bestC = diff;
-            diff = compare(leftPos, symbol, c, cCr, Move.DOWN);
+            diff = compare(leftPos, symbol, symbolRows, symbolCols, c, cCr, Move.DOWN);
             if (bestC > diff) bestC = diff;
             //if (bestC < 50) return 0;
             // Right
-            diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT * 2, symbol, c, cCr, Move.CENTER);
+            diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT * 2, symbol, symbolRows, symbolCols, c, cCr, Move.CENTER);
             if (bestC > diff) bestC = diff;
-            diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT * 2, symbol, c, cCr, Move.UP);
+            diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT * 2, symbol, symbolRows, symbolCols, c, cCr, Move.UP);
             if (bestC > diff) bestC = diff;
-            diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT * 2, symbol, c, cCr, Move.DOWN);
+            diff = compare(leftPos + SYMBOL_HORIZONTAL_SHIFT * 2, symbol, symbolRows, symbolCols, c, cCr, Move.DOWN);
             if (bestC > diff) bestC = diff;
             //if (bestC < 50) return 0;
         }
@@ -285,10 +298,14 @@ public class ProcessPixelLine implements ProcessLine<Mat> {
         for (int i = 0; i < symbols.size(); i++) {
             if (!symbols.isValid(i)) continue;
             Mat symbol = symbols.get(i);
-            if (width - symbol.cols() <= SYMBOL_HORIZONTAL_SHIFT + 1) continue;
+            int symbolRows = symbol.rows();
+            int symbolCols = symbol.cols();
+            if (width - symbolCols <= SYMBOL_HORIZONTAL_SHIFT + 1) continue;
+
+            byte[] symbolByte = symbols.getPixels(i);
 
             if (i == spacePosNumber) {
-                double diff = compare(pos, symbol, symbols.getCoefficient(i), symbols.getCorrection(i), Move.CENTER);
+                double diff = compare(pos, symbolByte, symbolRows, symbolCols, symbols.getCoefficient(i), symbols.getCorrection(i), Move.CENTER);
                 if (diff < 500) return i;
                 bestC = diff;
                 best = i;
@@ -299,7 +316,7 @@ public class ProcessPixelLine implements ProcessLine<Mat> {
             int flag = symbols.getFlag(i);
             if (SPIN && i % 3 != 0 && (flag == FLAG_DONT_SPIN || flag == FLAG_DONT_MOVE)) continue;
 
-            double diff = multi9Compare(pos - SYMBOL_HORIZONTAL_SHIFT, symbol, symbols.getCoefficient(i), symbols.getCorrection(i), flag);
+            double diff = multi9Compare(pos - SYMBOL_HORIZONTAL_SHIFT, symbolByte, symbolRows, symbolCols, symbols.getCoefficient(i), symbols.getCorrection(i), flag);
             if (diff == 0) return i;
             if (bestC > diff) {
                 bestC = diff;
