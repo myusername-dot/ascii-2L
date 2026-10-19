@@ -341,42 +341,111 @@ public class ProcessPixelLine implements ProcessLine<Mat> {
             symbol = temp;
         }
         if (COLORED) {
-            int symbolPixels = symbol.rows() * symbol.cols();
-            Mat temp = new Mat(
-                    symbol.rows(), symbol.cols(),
-                    CV_8UC3
-            );
-            double avgColor1 = 0., avgColor2 = 0, avgColor3 = 0;
-            for (int i = 0; i < symbol.rows(); i++)
-                for (int j = 0; j < symbol.cols(); j++) {
-                    double sPix = symbol.get(i, j)[0];
-                    temp.put(i, j, sPix, sPix, sPix);
-                    if (isFilling) {
-                        avgColor1 += rgbLine.get(i, pos + j)[0];
-                        avgColor2 += rgbLine.get(i, pos + j)[1];
-                        avgColor3 += rgbLine.get(i, pos + j)[2];
+            final int rows = symbol.rows();
+            final int cols = symbol.cols();
+            final int symbolPixels = rows * cols;
+
+            // ---- 1. Строим серую маску глифа (один Mat, без лишних аллокаций) ----
+            Mat mask = new Mat(rows, cols, CV_8UC3);
+            // Батчевое чтение символа: один JNI-вызов вместо rows*cols
+            byte[] symBytes = new byte[symbolPixels];
+            symbol.get(0, 0, symBytes);
+
+            // Заполняем маску серым (R=G=B=sPix) — как и раньше, но без put() на пиксель
+            byte[] maskBytes = new byte[symbolPixels * 3];
+            for (int k = 0; k < symbolPixels; k++) {
+                byte v = symBytes[k];
+                maskBytes[k * 3]     = v;
+                maskBytes[k * 3 + 1] = v;
+                maskBytes[k * 3 + 2] = v;
+            }
+            mask.put(0, 0, maskBytes);
+
+            if (isFilling) {
+                // ---- 2. Взвешенное среднее по маске глифа (сохраняет оттенок) ----
+                // Вес пикселя = вклад глифа в итоговое смешение:
+                //   BLACK_BACKGROUND: result = color AND mask  -> вес = 255 - sPix (чёрные пиксели "пропускают" цвет)
+                //   !BLACK_BACKGROUND: result = color OR mask  -> вес = sPix       (белые пиксели "пропускают" цвет)
+                // Дополнительно: пространственное затухание к краям (центр символа важнее).
+                final double cx = cols / 2.;
+                final double cy = rows / 2.;
+                final double sigma2 = 2.0 * (Math.max(rows, cols) / 2.5) * (Math.max(rows, cols) / 2.5);
+
+                // Батчевое чтение RGB-фрагмента кадра (один JNI-вызов)
+                // ВАЖНО: rgbLine в порядке BGR (OpenCV-конвенция для grabbedImage).
+                // Если у вас RGB — поменяйте индексы каналов ниже (см. комментарий в конце).
+                byte[] rgbBytes = new byte[rows * cols * 3];
+                rgbLine.submat(new Rect(pos, 0, cols, rows)).get(0, 0, rgbBytes);
+                // (submat — view; get копирует в массив, view можно не release)
+
+                double sumW = 0., sumB = 0., sumG = 0., sumR = 0.;
+                for (int i = 0; i < rows; i++) {
+                    for (int j = 0; j < cols; j++) {
+                        int idx = i * cols + j;
+                        double sPix = symBytes[idx] & 0xFF;
+                        double w = BLACK_BACKGROUND ? (255. - sPix) : sPix;
+                        if (w <= 0.) continue;
+                        // пространственный вес (гаусс)
+                        double dx = j - cx, dy = i - cy;
+                        w *= Math.exp(-(dx * dx + dy * dy) / sigma2);
+                        if (w < 1e-6) continue;
+
+                        int rgb = idx * 3;
+                        sumB += (rgbBytes[rgb]     & 0xFF) * w;
+                        sumG += (rgbBytes[rgb + 1] & 0xFF) * w;
+                        sumR += (rgbBytes[rgb + 2] & 0xFF) * w;
+                        sumW += w;
                     }
                 }
-            if (isFilling) {
-                avgColor1 = avgColor1 / symbolPixels + 50;
-                avgColor2 = avgColor2 / symbolPixels + 50;
-                avgColor3 = avgColor3 / symbolPixels + 50;
-                Mat colorMask = new Mat(
-                        symbol.rows(), symbol.cols(),
-                        CV_8UC3,
-                        new Scalar(avgColor1, avgColor2, avgColor3)
-                );
-                Mat temp2 = new Mat(
-                        symbol.rows(), symbol.cols(),
-                        CV_8UC3
-                );
 
-                if (BLACK_BACKGROUND) Core.bitwise_and(colorMask, temp, temp2);
-                else Core.bitwise_or(colorMask, temp, temp2);
+                double b, g, r;
+                if (sumW > 0.) {
+                    b = sumB / sumW;
+                    g = sumG / sumW;
+                    r = sumR / sumW;
+                } else {
+                    // глиф целиком "прозрачный" (не должно случаться, но на всякий случай)
+                    b = g = r = BLACK_BACKGROUND ? 0. : 255.;
+                }
 
-                symbol = temp2;
+                // ---- 3. Мультипликативный подъём тёмных цветов с сохранением оттенка ----
+                // Вместо аддитивного +50, которое "выцветает" и искажает R:G:B.
+                final double MIN_VISIBLE = 60.;
+                double max = Math.max(r, Math.max(g, b));
+                if (max > 0. && max < MIN_VISIBLE) {
+                    double k = MIN_VISIBLE / max;
+                    r *= k; g *= k; b *= k;
+                }
+                // clamp (после умножения может выйти за 255)
+                r = Math.min(255., r);
+                g = Math.min(255., g);
+                b = Math.min(255., b);
+
+                // ---- 4. Смешиваем цвет с маской глифа ----
+                // Вместо bitwise_and/or (которые "рвут" антиалиасинг) — alpha-blend:
+                //   BLACK_BACKGROUND: out = color * (sPix/255)          (глиф "проявляет" цвет из чёрного)
+                //   !BLACK_BACKGROUND: out = color*(1-sPix/255) + 255*(sPix/255)  (глиф — белый на цветном фоне)
+                Mat colorMask = new Mat(rows, cols, CV_8UC3, new Scalar(b, g, r));
+                Mat blended = new Mat(rows, cols, CV_8UC3);
+
+                if (BLACK_BACKGROUND) {
+                    // out = colorMask * (mask/255)
+                    Core.multiply(colorMask, mask, blended, 1. / 255.);
+                } else {
+                    // out = colorMask*(1 - m/255) + 255*(m/255)
+                    Mat inv = new Mat(rows, cols, CV_8UC3);
+                    Core.bitwise_not(mask, inv);
+                    Core.multiply(colorMask, inv, blended, 1. / 255.);
+                    // добавляем белый вклад глифа: 255 * (m/255) = m
+                    Core.add(blended, mask, blended);
+                }
+
+                symbol = blended;
+                // освобождаем нативные ресурсы (важно: Mat — нативный ресурс!)
+                colorMask.release();
             } else {
-                symbol = temp;
+                // контурные символы — как раньше, серые
+                symbol = mask;
             }
         }
         if (SPLIT_FILL && isFilling)
